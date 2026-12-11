@@ -14,14 +14,19 @@
 from __future__ import annotations
 
 import argparse
+import imaplib
 import json
 import os
 import re
 import sys
 import time
 from datetime import date, datetime, timezone
+from email import message_from_bytes
+from email.header import decode_header
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from playwright.sync_api import Browser, Page, sync_playwright
 
@@ -162,7 +167,7 @@ def fetch_meal_pfc(
         url = f"{ASKEN_BASE}/wsp/advice/{target_date}/{advice_id}"
         goto_asken(page, url)
         if is_login_page(page):
-            raise AuthError("あすけんのログインが切れています")
+            raise AuthError("あすけんのログインが切れています", code="cookie_expired")
         nutrients = parse_nutrients(page.content())
         if nutrients:
             meal_pfc[meal_key] = nutrients
@@ -267,7 +272,7 @@ def fetch_meals(page: Page, target_date: str) -> dict:
         url = f"{ASKEN_BASE}/wsp/meal/{key}/{target_date}"
         goto_asken(page, url)
         if is_login_page(page):
-            raise AuthError("あすけんのログインが切れています")
+            raise AuthError("あすけんのログインが切れています", code="cookie_expired")
         html = page.content()
         items = parse_eat_datas(html)
         meals[key] = items
@@ -288,7 +293,7 @@ def fetch_advice(page: Page, target_date: str) -> dict:
     url = f"{ASKEN_BASE}/wsp/advice/{target_date}"
     goto_asken(page, url)
     if is_login_page(page):
-        raise AuthError("あすけんのログインが切れています")
+        raise AuthError("あすけんのログインが切れています", code="cookie_expired")
     return parse_advice(page.content())
 
 
@@ -296,7 +301,7 @@ def fetch_exercise(page: Page, target_date: str) -> dict:
     url = f"{ASKEN_BASE}/wsp/exercise/{target_date}"
     goto_asken(page, url)
     if is_login_page(page):
-        raise AuthError("あすけんのログインが切れています")
+        raise AuthError("あすけんのログインが切れています", code="cookie_expired")
     return parse_exercise_datas(page.content())
 
 
@@ -314,7 +319,7 @@ def fetch_body(page: Page, target_date: str) -> dict:
     comment_url = f"{ASKEN_BASE}/wsp/comment/{target_date}"
     goto_asken(page, comment_url)
     if is_login_page(page):
-        raise AuthError("あすけんのログインが切れています")
+        raise AuthError("あすけんのログインが切れています", code="cookie_expired")
     body.update(parse_comment_body(page.content()))
 
     cal_url = f"{ASKEN_BASE}/my_diary/view_calendar/{year}/{month}/1/0/0"
@@ -334,7 +339,21 @@ def fetch_body(page: Page, target_date: str) -> dict:
 
 
 class AuthError(Exception):
-    pass
+    def __init__(self, message: str, code: str = "auth_failed"):
+        super().__init__(message)
+        self.code = code
+
+
+OTP_TEXT_RE = re.compile(
+    r"認証コード|認証番号|確認コード|セキュリティコード|ワンタイムパスワード|届いた(?:数字|番号|コード)|メールに届いた"
+)
+OTP_CODE_RES = (
+    re.compile(r"認証(?:コード|番号)\s*[:：は]?\s*([0-9]{4,8})"),
+    re.compile(r"(?:確認|セキュリティ)コード\s*[:：は]?\s*([0-9]{4,8})"),
+    re.compile(r"(?:コード|番号)\s*[:：は]\s*([0-9]{4,8})"),
+)
+OTP_NAME_HINTS = ("auth", "code", "pin", "otp", "token", "verify", "onetime", "passcode", "ninsho")
+SKIP_INPUT_TYPES = {"hidden", "password", "submit", "image", "checkbox", "radio", "button", "file"}
 
 
 def goto_asken(page: Page, url: str, *, retries: int = 3) -> None:
@@ -373,6 +392,334 @@ def is_authenticated(page: Page, probe_date: str) -> bool:
     return "V2WspMeal.eatDatas" in page.content()
 
 
+def normalize_mail_text(text: str) -> str:
+    text = text.translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = text.replace("&nbsp;", " ")
+    return re.sub(r"\s+", " ", text)
+
+
+def extract_otp_code(text: str) -> str | None:
+    plain = normalize_mail_text(text)
+    for pattern in OTP_CODE_RES:
+        match = pattern.search(plain)
+        if match:
+            return match.group(1)
+    return None
+
+
+def decode_mime_header(value: str | None) -> str:
+    if not value:
+        return ""
+    chunks: list[str] = []
+    for text, encoding in decode_header(value):
+        if isinstance(text, bytes):
+            chunks.append(text.decode(encoding or "utf-8", errors="replace"))
+        else:
+            chunks.append(text)
+    return "".join(chunks)
+
+
+def message_timestamp(msg) -> float | None:
+    raw = msg.get("Date")
+    if not raw:
+        return None
+    try:
+        parsed = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def message_text(msg) -> str:
+    chunks: list[str] = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() not in ("text/plain", "text/html"):
+                continue
+            payload = part.get_payload(decode=True) or b""
+            charset = part.get_content_charset() or "utf-8"
+            chunks.append(payload.decode(charset, errors="replace"))
+    else:
+        payload = msg.get_payload(decode=True) or b""
+        chunks.append(payload.decode(msg.get_content_charset() or "utf-8", errors="replace"))
+    return "\n".join(chunks)
+
+
+def imap_settings(email_hint: str) -> tuple[str, str, str] | None:
+    password = os.environ.get("ASKEN_IMAP_PASSWORD", "").strip()
+    if not password:
+        return None
+    user = (
+        os.environ.get("ASKEN_IMAP_USER", "").strip()
+        or email_hint.strip()
+        or os.environ.get("ASKEN_EMAIL", "").strip()
+    )
+    host = os.environ.get("ASKEN_IMAP_HOST", "imap.gmail.com").strip() or "imap.gmail.com"
+    if not user:
+        return None
+    return host, user, password
+
+
+def connect_imap(host: str, user: str, password: str) -> imaplib.IMAP4_SSL:
+    client = imaplib.IMAP4_SSL(host, timeout=30)
+    client.login(user, password)
+    return client
+
+
+def scan_mailbox_for_otp(client: imaplib.IMAP4_SSL, mailbox: str, not_before: float) -> str | None:
+    status, _ = client.select(mailbox, readonly=True)
+    if status != "OK":
+        return None
+    since = datetime.fromtimestamp(not_before - 86_400, timezone.utc).strftime("%d-%b-%Y")
+    status, data = client.search(None, "SINCE", since)
+    if status != "OK" or not data or not data[0]:
+        return None
+    message_ids = data[0].split()[-20:]
+    found: list[tuple[float, str, bool]] = []
+    for message_id in message_ids:
+        status, fetched = client.fetch(message_id, "(RFC822)")
+        if status != "OK" or not fetched or not fetched[0]:
+            continue
+        raw = fetched[0][1] if isinstance(fetched[0], tuple) else None
+        if not isinstance(raw, (bytes, bytearray)):
+            continue
+        msg = message_from_bytes(raw)
+        sent_at = message_timestamp(msg)
+        if sent_at is None or sent_at < not_before - 20:
+            continue
+        subject = decode_mime_header(msg.get("Subject"))
+        sender = decode_mime_header(msg.get("From"))
+        body = message_text(msg)
+        code = extract_otp_code(f"{subject}\n{body}")
+        if not code and ("認証" in subject or "確認コード" in subject):
+            match = re.search(r"\b([0-9]{4,8})\b", normalize_mail_text(subject))
+            code = match.group(1) if match else None
+        if not code:
+            continue
+        blob = f"{sender}\n{subject}\n{body[:2000]}".lower()
+        found.append((sent_at, code, "asken" in blob))
+    preferred = [item for item in found if item[2]] or found
+    if not preferred:
+        return None
+    preferred.sort(key=lambda item: item[0])
+    return preferred[-1][1]
+
+
+def wait_for_email_otp(not_before: float, email_hint: str, timeout_sec: int = 90) -> str | None:
+    settings = imap_settings(email_hint)
+    if not settings:
+        return None
+    host, user, password = settings
+    print("認証メールを確認しています...")
+    client: imaplib.IMAP4_SSL | None = None
+    try:
+        client = connect_imap(host, user, password)
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            for mailbox in ("INBOX", "[Gmail]/Spam"):
+                try:
+                    code = scan_mailbox_for_otp(client, mailbox, not_before)
+                except imaplib.IMAP4.error:
+                    continue
+                if code:
+                    return code
+            time.sleep(5)
+            try:
+                client.noop()
+            except imaplib.IMAP4.error:
+                client = connect_imap(host, user, password)
+    except imaplib.IMAP4.error as exc:
+        raise AuthError(
+            "認証メールの受信に失敗しました。"
+            "Gmail のアプリパスワード（ASKEN_IMAP_PASSWORD）と IMAP の有効化を確認してください。"
+            f"（{exc}）",
+            code="two_factor",
+        ) from exc
+    finally:
+        if client is not None:
+            try:
+                client.logout()
+            except Exception:
+                pass
+    return None
+
+
+def prompt_otp_from_tty() -> str | None:
+    if not sys.stdin.isatty():
+        return None
+    print("メールに届いた認証番号を入力してください: ", flush=True)
+    code = sys.stdin.readline().strip()
+    if re.fullmatch(r"[0-9]{4,8}", code):
+        return code
+    return None
+
+
+def obtain_otp(not_before: float, email_hint: str) -> str | None:
+    if imap_settings(email_hint):
+        code = wait_for_email_otp(not_before, email_hint)
+        if code:
+            return code
+    return prompt_otp_from_tty()
+
+
+def iter_visible_inputs(page: Page):
+    loc = page.locator("input")
+    count = min(loc.count(), 30)
+    for index in range(count):
+        item = loc.nth(index)
+        try:
+            if not item.is_visible():
+                continue
+        except Exception:
+            continue
+        input_type = (item.get_attribute("type") or "text").lower()
+        if input_type in SKIP_INPUT_TYPES:
+            continue
+        yield item
+
+
+def find_otp_input(page: Page):
+    visible = list(iter_visible_inputs(page))
+    singles = [item for item in visible if (item.get_attribute("maxlength") or "") == "1"]
+    if len(singles) >= 4:
+        return singles
+    for item in visible:
+        name = f"{item.get_attribute('name') or ''} {item.get_attribute('id') or ''}".lower()
+        if any(token in name for token in ("email", "mail", "passwd", "password")):
+            continue
+        maxlength = item.get_attribute("maxlength") or ""
+        autocomplete = (item.get_attribute("autocomplete") or "").lower()
+        inputmode = (item.get_attribute("inputmode") or "").lower()
+        if (
+            any(hint in name for hint in OTP_NAME_HINTS)
+            or maxlength in {"4", "5", "6", "7", "8"}
+            or autocomplete == "one-time-code"
+            or inputmode == "numeric"
+        ):
+            return item
+    if OTP_TEXT_RE.search(page_body_text(page)):
+        for item in visible:
+            name = f"{item.get_attribute('name') or ''} {item.get_attribute('id') or ''}".lower()
+            if any(token in name for token in ("email", "mail", "passwd", "password")):
+                continue
+            return item
+    return None
+
+
+def page_body_text(page: Page) -> str:
+    try:
+        return page.locator("body").inner_text(timeout=8_000)
+    except Exception:
+        return ""
+
+
+def is_otp_challenge(page: Page) -> bool:
+    if OTP_TEXT_RE.search(page_body_text(page)):
+        return True
+    if is_login_page(page):
+        return False
+    return find_otp_input(page) is not None
+
+
+def describe_challenge(page: Page) -> str:
+    path = urlparse(page.url).path or "/"
+    names: list[str] = []
+    try:
+        loc = page.locator("input")
+        count = min(loc.count(), 20)
+        for index in range(count):
+            item = loc.nth(index)
+            input_type = (item.get_attribute("type") or "text").lower()
+            if input_type == "hidden":
+                continue
+            name = item.get_attribute("name") or item.get_attribute("id") or ""
+            names.append(f"{input_type}:{name}")
+    except Exception:
+        pass
+    detail = f"path={path}"
+    if names:
+        detail += " inputs=" + ",".join(names)
+    return detail[:200]
+
+
+def submit_otp_form(page: Page) -> None:
+    selectors = (
+        'input[type="image"][alt*="認証"]',
+        'input[type="image"][alt*="確認"]',
+        'input[type="image"][alt*="送信"]',
+        'button:has-text("認証")',
+        'button:has-text("確認")',
+        'input[type="submit"]',
+        'button[type="submit"]',
+        'input[type="image"]',
+    )
+    for selector in selectors:
+        loc = page.locator(selector)
+        try:
+            if loc.count() == 0 or not loc.first.is_visible():
+                continue
+            try:
+                with page.expect_navigation(wait_until="domcontentloaded", timeout=60_000):
+                    loc.first.click()
+            except Exception:
+                loc.first.click()
+                page.wait_for_load_state("domcontentloaded", timeout=60_000)
+            time.sleep(0.8)
+            return
+        except Exception:
+            continue
+    page.keyboard.press("Enter")
+    time.sleep(0.8)
+
+
+def fill_otp(page: Page, code: str) -> None:
+    target = find_otp_input(page)
+    if target is None:
+        raise AuthError(
+            "二段階認証の画面は開きましたが、認証番号の入力欄が見つかりません。"
+            f"（{describe_challenge(page)}）",
+            code="two_factor",
+        )
+    if isinstance(target, list):
+        for index, digit in enumerate(code):
+            if index >= len(target):
+                break
+            target[index].fill(digit)
+    else:
+        target.fill(code)
+    submit_otp_form(page)
+
+
+def complete_email_otp(page: Page, not_before: float, email_hint: str) -> None:
+    has_mailbox = imap_settings(email_hint) is not None
+    code = obtain_otp(not_before, email_hint)
+    if not code:
+        if has_mailbox:
+            raise AuthError(
+                "認証メールが見つかりませんでした。あすけんからの認証番号メールが届いているか確認し、もう一度同期してください。",
+                code="two_factor",
+            )
+        raise AuthError(
+            "メールの認証番号が必要です。"
+            "Gmail のアプリパスワードを GitHub Secret ASKEN_IMAP_PASSWORD に登録すると、"
+            "同期時に自動入力します。手元で実行する場合は、表示された入力欄に番号を入れてください。",
+            code="two_factor",
+        )
+    print("認証番号を入力します")
+    fill_otp(page, code)
+
+
+def wait_for_login_result(page: Page, timeout: float = 8) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if is_otp_challenge(page) or not is_login_page(page):
+            return
+        time.sleep(0.4)
+
+
 def submit_login_form(page: Page, email: str, password: str) -> None:
     if not is_login_page(page):
         goto_asken(page, f"{ASKEN_BASE}/login")
@@ -380,6 +727,12 @@ def submit_login_form(page: Page, email: str, password: str) -> None:
     email_input.wait_for(state="visible", timeout=60_000)
     email_input.fill(email)
     page.locator(LOGIN_PASS_SEL).first.fill(password)
+    autologin = page.locator('input[type="checkbox"][name="CustomerMember[autologin]"]')
+    if autologin.count():
+        try:
+            autologin.first.check()
+        except Exception:
+            pass
     submit = page.locator(LOGIN_SUBMIT_SEL).first
     try:
         with page.expect_navigation(wait_until="domcontentloaded", timeout=60_000):
@@ -432,16 +785,33 @@ def login_with_credentials(
 ) -> None:
     probe = probe_date or date.today().isoformat()
     max_attempts = 3
+    last_detail = ""
     for attempt in range(1, max_attempts + 1):
         print(f"メールアドレスでログイン中... ({attempt}/{max_attempts})")
+        submitted_at = time.time()
         submit_login_form(page, email, password)
+        wait_for_login_result(page)
+        detail = describe_challenge(page)
+        if is_otp_challenge(page):
+            print("二段階認証の画面を検出しました")
+            complete_email_otp(page, submitted_at, email)
+            if is_authenticated(page, probe):
+                print("ログイン成功")
+                return
+            raise AuthError(
+                "認証番号を入力しましたがログインできませんでした。もう一度同期してください。",
+                code="two_factor",
+            )
         if is_authenticated(page, probe):
             print("ログイン成功")
             return
+        last_detail = detail
         print("セッションが確立されていません。再ログインを試みます...")
-    raise AuthError(
-        "ログインに失敗しました。メールアドレスとパスワードを確認してください。"
-    )
+        print(f"ログイン後の画面: {last_detail}")
+    message = "ログインに失敗しました。メールアドレスとパスワードを確認してください。"
+    if last_detail:
+        message += f"（{last_detail}）"
+    raise AuthError(message)
 
 
 def connect_chrome(playwright, port: int) -> tuple[Any, Page]:
@@ -800,11 +1170,15 @@ def run_sync(args: argparse.Namespace) -> int:
                 except Exception as exc:
                     print(f"Cookie更新スキップ: {exc}")
         except AuthError as exc:
-            err = "auth_failed" if used_credentials else "cookie_expired"
-            hint = (
-                " PCで refresh-cookies.bat を実行するか、"
-                "リズムケア設定のあすけんログイン情報を確認してください。"
+            err = getattr(exc, "code", None) or (
+                "auth_failed" if used_credentials else "cookie_expired"
             )
+            hint = ""
+            if err != "two_factor":
+                hint = (
+                    " PCで refresh-cookies.bat を実行するか、"
+                    "リズムケア設定のあすけんログイン情報を確認してください。"
+                )
             push_status(ok=False, error=err, message=str(exc) + hint)
             print(f"認証エラー: {exc}")
             return 1

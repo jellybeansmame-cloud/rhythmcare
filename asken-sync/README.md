@@ -40,6 +40,9 @@ GitHub Actions（毎日 1:00 JST）
 | `FIREBASE_SERVICE_ACCOUNT_JSON` | サービスアカウント JSON の**全文**（1行で貼り付け） |
 | `ASKEN_EMAIL` | あすけんのログインメールアドレス |
 | `ASKEN_PASSWORD` | あすけんのパスワード |
+| `ASKEN_IMAP_PASSWORD` | 認証番号メールを読むためのアプリパスワード（二段階認証が出る場合） |
+| `ASKEN_IMAP_USER` | 認証メールが届くアドレス。省略時はあすけんのメールアドレス |
+| `ASKEN_IMAP_HOST` | 省略時は `imap.gmail.com` |
 
 ### 4. あすけんログイン情報の登録（初回）
 
@@ -61,9 +64,19 @@ GitHub → Actions → **Asuken Sync** → **Run workflow**
 
 ## ログインエラー時
 
-GitHub Actions が連続で失敗する場合:
+メールで認証番号（二段階認証）を求められる場合、GitHub Actions はその番号を自分では見られません。Gmail なら次で自動入力できます。
 
-1. PC で `refresh-cookies.bat` をダブルクリック（あすけんに Chrome でログインした状態で実行）
+1. Google アカウントで 2 段階認証を有効にし、[アプリパスワード](https://myaccount.google.com/apppasswords) を発行する（メール用）
+2. Gmail の設定で IMAP を有効にする
+3. GitHub Secret `ASKEN_IMAP_PASSWORD` にそのアプリパスワードを登録する
+4. 認証メールがあすけんのログインアドレス以外に届く場合は `ASKEN_IMAP_USER` も登録する
+5. この変更を main に載せたあと、Actions → **Asuken Sync** → **Run workflow**
+
+アプリパスワードはリズムケアの画面には保存しません。GitHub Secrets だけに置きます。
+
+それ以外で GitHub Actions が連続で失敗する場合:
+
+1. PC で `refresh-cookies.bat` をダブルクリック（あすけんに Chrome でログインした状態で実行。認証番号もその画面で入力）
 2. リズムケア設定 →「あすけんログイン」でパスワードを確認・再保存
 3. GitHub Secrets の `ASKEN_EMAIL` / `ASKEN_PASSWORD` が最新か確認
 4. Actions → **Asuken Sync** → **Run workflow** で手動再実行
