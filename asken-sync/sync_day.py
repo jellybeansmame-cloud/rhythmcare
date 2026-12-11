@@ -645,34 +645,59 @@ def describe_challenge(page: Page) -> str:
     return detail[:200]
 
 
-def submit_otp_form(page: Page) -> None:
+def click_and_wait(page: Page, loc) -> None:
+    try:
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=20_000):
+            loc.click()
+    except Exception:
+        try:
+            loc.click()
+        except Exception:
+            return
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=20_000)
+        except Exception:
+            pass
+    time.sleep(0.6)
+
+
+def submit_otp_form(page: Page, target) -> None:
+    if not isinstance(target, list):
+        try:
+            target.press("Enter")
+            page.wait_for_load_state("domcontentloaded", timeout=15_000)
+        except Exception:
+            pass
+        time.sleep(0.6)
+        if not is_otp_challenge(page):
+            return
     selectors = (
         'input[type="image"][alt*="認証"]',
-        'input[type="image"][alt*="確認"]',
         'input[type="image"][alt*="送信"]',
         'button:has-text("認証")',
-        'button:has-text("確認")',
+        'input[type="submit"][value*="認証"]',
+        'button:has-text("送信")',
         'input[type="submit"]',
         'button[type="submit"]',
-        'input[type="image"]',
     )
     for selector in selectors:
         loc = page.locator(selector)
         try:
-            if loc.count() == 0 or not loc.first.is_visible():
-                continue
-            try:
-                with page.expect_navigation(wait_until="domcontentloaded", timeout=60_000):
-                    loc.first.click()
-            except Exception:
-                loc.first.click()
-                page.wait_for_load_state("domcontentloaded", timeout=60_000)
-            time.sleep(0.8)
-            return
+            count = min(loc.count(), 5)
         except Exception:
             continue
-    page.keyboard.press("Enter")
-    time.sleep(0.8)
+        for index in range(count):
+            item = loc.nth(index)
+            try:
+                if not item.is_visible():
+                    continue
+                label = f"{item.get_attribute('value') or ''} {item.get_attribute('alt') or ''} {item.inner_text()}"
+            except Exception:
+                continue
+            if any(skip in label for skip in ("再送", "戻る", "キャンセル", "メールが届かない")):
+                continue
+            click_and_wait(page, item)
+            return
 
 
 def fill_otp(page: Page, code: str) -> None:
@@ -690,7 +715,8 @@ def fill_otp(page: Page, code: str) -> None:
             target[index].fill(digit)
     else:
         target.fill(code)
-    submit_otp_form(page)
+    print(f"認証番号を入力します（{len(code)}桁）", flush=True)
+    submit_otp_form(page, target)
 
 
 def complete_email_otp(page: Page, not_before: float, email_hint: str) -> None:
@@ -708,8 +734,9 @@ def complete_email_otp(page: Page, not_before: float, email_hint: str) -> None:
             "同期時に自動入力します。手元で実行する場合は、表示された入力欄に番号を入れてください。",
             code="two_factor",
         )
-    print("認証番号を入力します")
+    print(f"認証画面: {describe_challenge(page)}", flush=True)
     fill_otp(page, code)
+    print(f"認証番号の送信後: {describe_challenge(page)}", flush=True)
 
 
 def wait_for_login_result(page: Page, timeout: float = 8) -> None:
@@ -793,13 +820,18 @@ def login_with_credentials(
         wait_for_login_result(page)
         detail = describe_challenge(page)
         if is_otp_challenge(page):
-            print("二段階認証の画面を検出しました")
+            print("二段階認証の画面を検出しました", flush=True)
+            print(f"ログイン後の画面: {detail}", flush=True)
             complete_email_otp(page, submitted_at, email)
-            if is_authenticated(page, probe):
+            if is_authenticated(page, probe) or (
+                not is_otp_challenge(page) and is_authenticated(page, probe)
+            ):
                 print("ログイン成功")
                 return
+            after = describe_challenge(page)
             raise AuthError(
-                "認証番号を入力しましたがログインできませんでした。もう一度同期してください。",
+                "認証番号を入力しましたがログインできませんでした。"
+                f"（{after}）",
                 code="two_factor",
             )
         if is_authenticated(page, probe):
