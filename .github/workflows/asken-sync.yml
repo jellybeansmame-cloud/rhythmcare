@@ -5,6 +5,11 @@ on:
     # 毎日 1:00 JST (16:00 UTC)
     - cron: "0 16 * * *"
   workflow_dispatch:
+    inputs:
+      dates:
+        description: "取り直す日（スペース区切り YYYY-MM-DD）。空なら前日"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -12,7 +17,7 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -40,11 +45,19 @@ jobs:
           ASKEN_IMAP_HOST: ${{ secrets.ASKEN_IMAP_HOST }}
           PYTHONUNBUFFERED: "1"
         run: |
-          # 1:00 JST 実行 = 日付は翌日なので「前日分」を取得
-          DATE=$(python -c "from datetime import datetime, timedelta; from zoneinfo import ZoneInfo; print((datetime.now(ZoneInfo('Asia/Tokyo')).date() - timedelta(days=1)).strftime('%Y-%m-%d'))")
-          echo "date=$DATE" >> "$GITHUB_OUTPUT"
-          echo "Sync target date: $DATE"
-          python asken-sync/sync_day.py --push --date "$DATE"
+          if [ -n "${{ inputs.dates }}" ]; then
+            DATES="${{ inputs.dates }}"
+          else
+            # 1:00 JST 実行 = 日付は翌日なので「前日分」を取得
+            DATES=$(python -c "from datetime import datetime, timedelta; from zoneinfo import ZoneInfo; print((datetime.now(ZoneInfo('Asia/Tokyo')).date() - timedelta(days=1)).strftime('%Y-%m-%d'))")
+          fi
+          echo "date=${DATES##* }" >> "$GITHUB_OUTPUT"
+          FAIL=0
+          for DATE in $DATES; do
+            echo "Sync target date: $DATE"
+            python asken-sync/sync_day.py --push --date "$DATE" || FAIL=1
+          done
+          exit $FAIL
 
       - name: Record sync activity
         if: success()
